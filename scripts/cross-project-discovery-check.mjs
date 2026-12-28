@@ -1,7 +1,11 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import process from "node:process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const USER_AGENT = "ai-saas-guard-cross-project-discovery";
 const DEFAULT_OUTPUT = ".local/cross-project-discovery/latest.json";
@@ -63,7 +67,7 @@ const REQUIRED_CHECKS = [
     id: "pagestow-home",
     label: "PageStow homepage",
     url: "https://plugin.tiybai.com/",
-    patterns: ["Related TIYBAI projects", "ai-saas-guard"],
+    patterns: ["More from TIYBAI", "ai-saas-guard"],
     forbiddenPatterns: ["https://shop.tiybai.com/", "PawMiles"]
   },
   {
@@ -153,18 +157,39 @@ function usage() {
   ].join("\n");
 }
 
+// Cloudflare-hosted TIYBAI domains reject Node's built-in fetch (undici)
+// while curl succeeds from the same machine — same failure class as the
+// urllib truncation on CF domains documented in the workspace AGENTS.md.
+// Fetch through a curl subprocess instead; curl is preinstalled on the
+// ubuntu-latest GitHub Actions runner and on macOS.
+const CURL_STATUS_MARKER = "__CPD_STATUS__:";
+const CURL_URL_MARKER = "__CPD_URL__:";
+
 async function fetchText(url) {
-  const response = await fetch(url, {
-    headers: {
-      "user-agent": USER_AGENT,
-      accept: "text/plain,text/html,application/xml,application/json;q=0.9,*/*;q=0.1"
-    }
-  });
-  const text = await response.text();
+  const { stdout } = await execFileAsync(
+    "curl",
+    [
+      "-sSL",
+      "--max-time", "30",
+      "-A", USER_AGENT,
+      "-H", "Accept: text/plain,text/html,application/xml,application/json;q=0.9,*/*;q=0.1",
+      "-w", `\n${CURL_STATUS_MARKER}%{http_code}\n${CURL_URL_MARKER}%{url_effective}`,
+      url
+    ],
+    { maxBuffer: 16 * 1024 * 1024 }
+  );
+  const markerIndex = stdout.lastIndexOf(`\n${CURL_STATUS_MARKER}`);
+  if (markerIndex === -1) {
+    throw new Error("curl output missing status trailer");
+  }
+  const text = stdout.slice(0, markerIndex);
+  const trailer = stdout.slice(markerIndex + 1).split("\n");
+  const status = Number.parseInt(trailer[0].slice(CURL_STATUS_MARKER.length), 10);
+  const finalUrl = trailer[1].slice(CURL_URL_MARKER.length);
   return {
-    ok: response.ok,
-    status: response.status,
-    finalUrl: response.url,
+    ok: status >= 200 && status < 300,
+    status,
+    finalUrl,
     text
   };
 }
@@ -203,18 +228,23 @@ async function checkPage(check, required) {
 
 async function checkRedirect() {
   try {
-    const response = await fetch("https://git.tiybai.com/", {
-      headers: { "user-agent": USER_AGENT },
-      redirect: "follow"
-    });
+    const { stdout } = await execFileAsync("curl", [
+      "-s", "-o", "/dev/null", "-L",
+      "--max-time", "30",
+      "-A", USER_AGENT,
+      "-w", "%{http_code} %{url_effective}",
+      "https://git.tiybai.com/"
+    ]);
+    const [statusText, finalUrl] = stdout.trim().split(" ");
+    const status = Number.parseInt(statusText, 10);
     return {
       id: "git-tiybai-redirect",
       label: "git.tiybai.com redirect",
       url: "https://git.tiybai.com/",
-      finalUrl: response.url,
-      status: response.status,
+      finalUrl,
+      status,
       required: true,
-      ok: response.ok && response.url.startsWith("https://github.com/zr9959/ai-saas-guard")
+      ok: status >= 200 && status < 300 && finalUrl.startsWith("https://github.com/zr9959/ai-saas-guard")
     };
   } catch (error) {
     return {
@@ -232,16 +262,14 @@ async function checkRedirect() {
 
 async function checkNpm() {
   try {
-    const response = await fetch("https://registry.npmjs.org/ai-saas-guard/latest", {
-      headers: { "user-agent": USER_AGENT, accept: "application/json" }
-    });
-    const body = await response.json();
+    const response = await fetchText("https://registry.npmjs.org/ai-saas-guard/latest");
+    const body = JSON.parse(response.text);
     const keywords = Array.isArray(body.keywords) ? body.keywords : [];
     return {
       id: "npm-latest-metadata",
       label: "npm latest metadata",
       url: "https://registry.npmjs.org/ai-saas-guard/latest",
-      finalUrl: response.url,
+      finalUrl: response.finalUrl,
       status: response.status,
       required: false,
       ok: response.ok,
